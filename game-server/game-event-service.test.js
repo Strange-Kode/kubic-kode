@@ -1,4 +1,4 @@
-import { test, describe, before, after, mock } from "node:test";
+import { test, describe, before, after, afterEach, mock } from "node:test";
 import assert from "node:assert";
 import http from "node:http";
 import { once } from "node:events";
@@ -15,8 +15,8 @@ const SPECTATOR_SEAT = 2;
 
 const removedSessionIds = [];
 
-/* A live session with no participants and no game: what the broadcast
-   cleanup removes once nobody is seated */
+/* getParticipants is empty so the broadcast cleanup may remove the session;
+   getPlayableParticipants still seats a player for the socket check */
 const sessionManagerDouble = {
   getSession(id) {
     if (id !== SESSION_ID) return null;
@@ -24,6 +24,7 @@ const sessionManagerDouble = {
       getParticipantById: (participantId) =>
         [SEAT, SPECTATOR_SEAT].includes(Number(participantId)) ? { id: Number(participantId) } : null,
       getParticipants: () => [],
+      getPlayableParticipants: () => [{ id: SEAT }],
       getGameInstance: () => null,
     };
   },
@@ -76,11 +77,11 @@ const closeAndSettle = async (socket) => {
 const seatQuery = (seat) =>
   `sessionId=${SESSION_ID}&participantId=${seat}&gameToken=${encodeURIComponent(gameTokenService.instance.generateToken(SESSION_ID, seat))}`;
 
-const createSessionSpy = () => {
+const createSessionSpy = ({ disconnected = false } = {}) => {
   const calls = { markEnded: 0 };
   const session = {
     getSessionId: () => SESSION_ID,
-    getPlayableParticipants: () => [{ id: SEAT, disconnected: false }],
+    getPlayableParticipants: () => [{ id: SEAT, disconnected }],
     getGameInstance: () => ({ requiredPlayers: () => 1, getGameEngine: () => ({ getTurnNumber: () => 0 }) }),
     markEnded: () => { calls.markEnded += 1; },
   };
@@ -191,6 +192,23 @@ describe("connection bookkeeping", () => {
 });
 
 describe("what keeps a session alive", () => {
+  // A closed seat leaves a running reconnect timer that would carry into the next test
+  afterEach(() => GameEventService.cleanupSession(SESSION_ID));
+
+  test("a player who is reloading keeps the session alive when someone else leaves", async () => {
+    await closeAndSettle(await openSocket(seatQuery(SEAT)));
+    const { session, calls } = createSessionSpy();
+    GameEventService.checkSessionViability(session);
+    assert.strictEqual(calls.markEnded, 0);
+  });
+
+  test("a player who did not come back in time no longer keeps the session alive", async () => {
+    await closeAndSettle(await openSocket(seatQuery(SEAT)));
+    const { session, calls } = createSessionSpy({ disconnected: true });
+    GameEventService.checkSessionViability(session);
+    assert.strictEqual(calls.markEnded, 1);
+  });
+
   test("a seatless socket alone does not keep a session alive", async () => {
     const seatless = await openSocket(`sessionId=${SESSION_ID}`);
     try {
@@ -214,6 +232,21 @@ describe("what keeps a session alive", () => {
     } finally {
       mock.timers.reset();
       await closeAndSettle(seatless);
+    }
+  });
+
+  /* The game history broadcasts with a stand-in that knows its session id but not its
+     players. A throw there aborts markEnded, and the session is never removed. */
+  test("a broadcast from the game history's session stand-in reaches the player's socket", async () => {
+    const seated = await openSocket(seatQuery(SEAT));
+    try {
+      const received = once(seated, "message", { signal: AbortSignal.timeout(1000) });
+      const sessionStandIn = { getSessionId: () => SESSION_ID, getGameInstance: () => null };
+      GameEventService.broadcastToSession(sessionStandIn, { type: "kubic::gameEnded", payload: {} });
+      const [data] = await received;
+      assert.strictEqual(JSON.parse(data.toString()).type, "kubic::gameEnded");
+    } finally {
+      await closeAndSettle(seated);
     }
   });
 

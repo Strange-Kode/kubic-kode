@@ -11,7 +11,9 @@ const WS_CLOSE_UNAUTHORIZED = 4401;
 const WS_CLOSE_TRY_AGAIN_LATER = 1013;
 
 const connectionsBySession = new Map();
-const socketParticipantIds = new WeakMap(); // ws -> participantId as sent in the URL
+// ws -> participantId as sent in the URL. Kept per socket because participantConnections
+// holds one socket per seat, and a reload's old socket closing deletes the new one's entry.
+const socketParticipantIds = new WeakMap();
 const participantConnections = new Map(); // sessionId -> Map(participantId -> ws)
 const heartbeatIntervals = new Map(); // sessionId -> interval
 const connectionTimeouts = new Map(); // sessionId -> Map(participantId -> timeout)
@@ -367,11 +369,22 @@ function handleSessionTermination(sessionId, participantId) {
 /* Only a player's socket keeps a session alive. A seatless socket needs no
    token and /spectate hands a spectator token to anyone, and session ids are
    public, so counting either would let an outsider pin any session. Checked
-   against the current players, so a socket whose player left stops counting. */
-function hasPlayerSocket(session) {
-  const conns = connectionsBySession.get(session.getSessionId()) || [];
+   against the current players, so a socket whose player left stops counting.
+   Takes an id because broadcastToSession is also called with session
+   stand-ins that know their id but not their players. */
+function hasPlayerSocket(sessionId) {
+  const session = _sessionManager?.getSession(sessionId);
+  if (!session) return false;
+  const conns = connectionsBySession.get(sessionId) || [];
   const playerIds = new Set(session.getPlayableParticipants().map(p => String(p.id)));
   return conns.some(ws => playerIds.has(socketParticipantIds.get(ws)));
+}
+
+/* A player whose socket just closed gets the heartbeat timeout to come back. Their
+   timer entry outlives that timeout, so the disconnected flag is what ends the grace. */
+function isAwaitingReconnect(sessionId, playableParticipants) {
+  const sessionTimeouts = connectionTimeouts.get(sessionId);
+  return playableParticipants.some(p => !p.disconnected && sessionTimeouts?.has(String(p.id)));
 }
 
 function checkSessionViability(session) {
@@ -383,8 +396,8 @@ function checkSessionViability(session) {
   const gameInstance = session.getGameInstance();
   const requiredPlayers = gameInstance ? gameInstance.requiredPlayers() : 2;
 
-  // Check if there are no active connections (orphaned session)
-  if (!hasPlayerSocket(session)) {
+  // Orphaned: no player is connected and none is still expected back
+  if (!hasPlayerSocket(sessionId) && !isAwaitingReconnect(sessionId, playableParticipants)) {
     kubicLog.warn(`[GameEventService]::checkSessionViability: Session ${sessionId} has no player connections, ending orphaned session`);
     session.markEnded();
     setTimeout(() => {
@@ -494,7 +507,7 @@ function broadcastToSession(gameSession, messageObj) {
   }
   const message = JSON.stringify(finalMessageObj);
   
-  if (!hasPlayerSocket(gameSession)) {
+  if (!hasPlayerSocket(sessionId)) {
     // Trigger session cleanup only if no participants are connected and no game is active
     setTimeout(() => {
       if (!_sessionManager) return;
