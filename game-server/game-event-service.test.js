@@ -26,6 +26,7 @@ const sessionManagerDouble = {
       getParticipants: () => [],
       getPlayableParticipants: () => [{ id: SEAT }],
       getGameInstance: () => null,
+      getEndReason: () => null,
     };
   },
   removeSession(id) {
@@ -83,6 +84,7 @@ const createSessionSpy = ({ disconnected = false } = {}) => {
     getSessionId: () => SESSION_ID,
     getPlayableParticipants: () => [{ id: SEAT, disconnected }],
     getGameInstance: () => ({ requiredPlayers: () => 1, getGameEngine: () => ({ getTurnNumber: () => 0 }) }),
+    getEndReason: () => null,
     markEnded: () => { calls.markEnded += 1; },
   };
   return { session, calls };
