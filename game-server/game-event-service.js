@@ -4,14 +4,6 @@ import { KubicBroadcastError, ErrorCodes } from "../game-engine/kubic-kode-error
 import { resolveSeat } from "./game-token-middleware.js";
 import { SESSION_END_REASONS } from "./session/session-end-reasons.js";
 
-/* Ends after which the session is removed. A won or tied game stays open for
-   the game-over screen and a rematch vote, so sockets may still bind to it */
-const TEARDOWN_END_REASONS = new Set([
-  SESSION_END_REASONS.ORPHANED,
-  SESSION_END_REASONS.INSUFFICIENT_PLAYERS,
-  SESSION_END_REASONS.HOLD_EXPIRED,
-]);
-
 /* Application close code for a refused seat; the client's WS_CLOSE_UNAUTHORIZED
    (client/kubic-kode-helper/core/constants.js) is its pair and treats it as
    final, no reconnect. The client bundle cannot share a module with the server. */
@@ -20,10 +12,16 @@ const WS_CLOSE_UNAUTHORIZED = 4401;
 const WS_CLOSE_TRY_AGAIN_LATER = 1013;
 
 const connectionsBySession = new Map();
+// ws -> participantId as sent in the URL. Kept per socket because participantConnections
+// holds only a seat's latest socket, while an older tab still counts as a player's socket.
+const socketParticipantIds = new WeakMap();
 const participantConnections = new Map(); // sessionId -> Map(participantId -> ws)
 const heartbeatIntervals = new Map(); // sessionId -> interval
 const connectionTimeouts = new Map(); // sessionId -> Map(participantId -> timeout)
 const sessionHolds = new Map(); // sessionId -> timeout that ends a held session
+/* Sessions about to be removed. The end reason can't tell: a won or tied game keeps its
+   reason both while it waits for a rematch and once its players are gone */
+const sessionsTearingDown = new WeakSet();
 let wss = null;
 
 /** Set by SessionManager via setSessionManager() to avoid circular import. */
@@ -185,14 +183,15 @@ function getRegisteredBroadcasts() {
  */
 function getHandshakeRefusal(sessionId, participantId, gameToken) {
   // In the gap between ending and removal, a socket would bind to a dead session and never hear it ended
-  if (TEARDOWN_END_REASONS.has(_sessionManager.getSession(sessionId)?.getEndReason())) {
+  const session = _sessionManager.getSession(sessionId);
+  if (session && sessionsTearingDown.has(session)) {
     return "Game session has ended";
   }
   if (participantId) {
     const seat = resolveSeat(_sessionManager, sessionId, participantId, gameToken);
     return seat.refusal ? seat.refusal.message : null;
   }
-  return _sessionManager.getSession(sessionId) ? null : "Game session not found";
+  return session ? null : "Game session not found";
 }
 
 function initWebSocketServer(server) {
@@ -235,6 +234,7 @@ function initWebSocketServer(server) {
     
     // Track participant connection
     if (participantId) {
+      socketParticipantIds.set(ws, participantId);
       if (!participantConnections.has(sessionId)) {
         participantConnections.set(sessionId, new Map());
       }
@@ -268,25 +268,28 @@ function initWebSocketServer(server) {
     });
     
     ws.on("close", () => {
-      // A socket that outlives cleanupSession must not recreate the session's entry
-      if (connectionsBySession.has(sessionId)) {
-        connectionsBySession.set(sessionId, connectionsBySession.get(sessionId).filter(conn => conn !== ws));
+      const remainingConns = (connectionsBySession.get(sessionId) || []).filter(conn => conn !== ws);
+      if (remainingConns.length === 0) {
+        connectionsBySession.delete(sessionId);
+      } else {
+        connectionsBySession.set(sessionId, remainingConns);
       }
       
       /* A phone often opens its new socket before the old one finishes
-         closing, and a player can have the same seat open in two tabs. Only
-         the seat's registered socket unregisters it, and the timers start
-         once the seat is left with no socket at all */
+         closing, and a player can have the same seat open in two tabs, so
+         only the seat's registered socket unregisters it. The timers start even
+         if an older socket looks open, since it may be a dead connection */
       const seatSockets = participantConnections.get(sessionId);
       if (participantId && seatSockets?.get(participantId) === ws) {
         seatSockets.delete(participantId);
+        askOlderSocketsToTakeSeat(sessionId, participantId);
       }
 
-      kubicLog.debug(`[GameEventService]::initWebSocketServer: WebSocket closed for (session ${sessionId}, participant ${participantId}), remaining connections: ${(connectionsBySession.get(sessionId) || []).length}`);
+      kubicLog.debug(`[GameEventService]::initWebSocketServer: WebSocket closed for (session ${sessionId}, participant ${participantId}), remaining connections: ${remainingConns.length}`);
 
-      const isSeatLeftWithoutSocket = Boolean(participantId) && !seatSockets?.has(participantId);
+      const isSeatUnregistered = Boolean(participantId) && !seatSockets?.has(participantId);
       const hasPendingTimeout = connectionTimeouts.get(sessionId)?.has(participantId);
-      if (isSeatLeftWithoutSocket && !hasPendingTimeout) {
+      if (isSeatUnregistered && !hasPendingTimeout) {
         startParticipantTimeout(sessionId, participantId);
       }
     });
@@ -294,10 +297,25 @@ function initWebSocketServer(server) {
   });
 }
 
+/* A live client answers a heartbeat at once, and the answer takes the seat back in
+   handleHeartbeat. Waiting for its own next beat could outlast the heartbeat timeout */
+function askOlderSocketsToTakeSeat(sessionId, participantId) {
+  const conns = connectionsBySession.get(sessionId) || [];
+  conns
+    .filter(conn => socketParticipantIds.get(conn) === participantId && conn.readyState === conn.OPEN)
+    .forEach(conn => conn.send(JSON.stringify({ type: "kubic::heartbeat", payload: { timestamp: Date.now() } })));
+}
+
 function handleHeartbeat(sessionId, participantId, ws) {
   if (participantId) {
-    // A seat's older socket keeps answering heartbeats but no longer speaks for the seat
-    if (participantConnections.get(sessionId)?.get(participantId) === ws) {
+    // When a seat's newer socket closes first, the older one takes the seat back by proving it is alive
+    const seatSockets = participantConnections.get(sessionId);
+    const isStillSeated = Boolean(_sessionManager?.getSession(sessionId)?.getParticipantById(participantId));
+    if (seatSockets && isStillSeated && !seatSockets.has(participantId)) {
+      seatSockets.set(participantId, ws);
+      markParticipantReconnected(sessionId, participantId);
+    }
+    if (seatSockets?.get(participantId) === ws) {
       resetParticipantTimeout(sessionId, participantId);
     }
     
@@ -374,7 +392,11 @@ function handleSessionTermination(sessionId, participantId) {
   if (!session) return;
   const participant = session.getParticipantById(participantId);
   if (!participant) return;
-  if (sessionHolds.has(sessionId) && participant.type === "user") return;
+  // The hold stands in for removal, and its own timer bounds the wait
+  if (getHoldableHuman(session)?.id === participant.id) {
+    holdSession(session);
+    return;
+  }
   // The URL gives a string id; removeParticipant matches the numeric one strictly
   session.removeParticipant(participant.id);
   broadcastToSession(session, {
@@ -402,20 +424,15 @@ function getHoldableHuman(session) {
 
 /* The hold owns its own timer, so how long a session waits does not depend
    on which participant's reconnection timer happens to fire first */
-function holdSession(session, human) {
+function holdSession(session) {
   const sessionId = session.getSessionId();
-  /* The hold replaces the human's removal; their disconnect mark still lands.
-     Cleared on every pass, since the close handler can start the human's
-     timers after the hold began */
-  const humanTimeouts = connectionTimeouts.get(sessionId)?.get(String(human.id));
-  if (humanTimeouts) clearTimeout(humanTimeouts.reconnectionTimeout);
   if (sessionHolds.has(sessionId)) return;
   kubicLog.info(`[GameEventService]::holdSession: Holding session ${sessionId} for its only human, up to ${SOLO_RECONNECTION_WINDOW}ms`);
   sessionHolds.set(sessionId, setTimeout(() => {
     sessionHolds.delete(sessionId);
     // The game can end during the hold (a computer's move wins); it already reported why
     if (session.getEndReason()) {
-      if (_sessionManager) _sessionManager.removeSession(sessionId);
+      endSession(session, session.getEndReason(), 0);
       return;
     }
     kubicLog.warn(`[GameEventService]::holdSession: Hold on session ${sessionId} expired`);
@@ -439,7 +456,8 @@ function markParticipantReconnected(sessionId, participantId) {
   const session = _sessionManager.getSession(sessionId);
   const participant = session?.getParticipantById(participantId);
   if (!participant) return;
-  // A hold can start before the heartbeat timeout marks the human disconnected
+  // Not limited to a human marked disconnected: a hold can start before the mark
+  // when the reconnection window is set shorter than the heartbeat timeout
   if (participant.type === "user") releaseHold(sessionId);
   if (!participant.disconnected) return;
   session.updateParticipantConnection(participant.id, true);
@@ -455,6 +473,7 @@ function markParticipantReconnected(sessionId, participantId) {
 
 function endSession(session, reason, removalDelayMs) {
   const sessionId = session.getSessionId();
+  sessionsTearingDown.add(session);
   // A finished game already fired session:ended with its own reason
   if (!session.getEndReason()) session.markEnded(reason);
   setTimeout(() => {
@@ -462,9 +481,29 @@ function endSession(session, reason, removalDelayMs) {
   }, removalDelayMs);
 }
 
+/* Only a player's socket keeps a session alive. A seatless socket needs no
+   token and /spectate hands a spectator token to anyone, and session ids are
+   public, so counting either would let an outsider pin any session. Checked
+   against the current players, so a socket whose player left stops counting.
+   Takes an id because broadcastToSession is also called with session
+   stand-ins that know their id but not their players. */
+function hasPlayerSocket(sessionId) {
+  const session = _sessionManager?.getSession(sessionId);
+  if (!session) return false;
+  const conns = connectionsBySession.get(sessionId) || [];
+  const playerIds = new Set(session.getPlayableParticipants().map(p => String(p.id)));
+  return conns.some(ws => playerIds.has(socketParticipantIds.get(ws)));
+}
+
+/* A player whose socket just closed gets the heartbeat timeout to come back. Their
+   timer entry outlives that timeout, so the disconnected flag is what ends the grace. */
+function isAwaitingReconnect(sessionId, playableParticipants) {
+  const sessionTimeouts = connectionTimeouts.get(sessionId);
+  return playableParticipants.some(p => !p.disconnected && sessionTimeouts?.has(String(p.id)));
+}
+
 function checkSessionViability(session) {
   const sessionId = session.getSessionId();
-  const conns = connectionsBySession.get(sessionId) || [];
   const playableParticipants = session.getPlayableParticipants();
   const connectedParticipants = playableParticipants.filter(p => !p.disconnected);
 
@@ -472,34 +511,33 @@ function checkSessionViability(session) {
   const gameInstance = session.getGameInstance();
   const requiredPlayers = gameInstance ? gameInstance.requiredPlayers() : 2;
 
-  /* Away means no open socket, from the close on: another participant's timer
-     can bring the session here before the heartbeat timeout marks the human */
-  const holdableHuman = getHoldableHuman(session);
-  const isHumanAway = Boolean(holdableHuman) && !isParticipantConnected(sessionId, String(holdableHuman.id));
-  if (isHumanAway) {
-    holdSession(session, holdableHuman);
+  // Orphaned: no player is connected and none is still expected back
+  const isOrphaned = !hasPlayerSocket(sessionId) && !isAwaitingReconnect(sessionId, playableParticipants);
+  const hasEnoughPlayers = connectedParticipants.length >= requiredPlayers;
+  if (!isOrphaned && hasEnoughPlayers) return;
+
+  if (getHoldableHuman(session)?.disconnected) {
+    holdSession(session);
     return;
   }
 
-  if (conns.length === 0) {
-    kubicLog.warn(`[GameEventService]::checkSessionViability: Session ${sessionId} has no active connections, ending orphaned session`);
+  if (isOrphaned) {
+    kubicLog.warn(`[GameEventService]::checkSessionViability: Session ${sessionId} has no player connections, ending orphaned session`);
     endSession(session, SESSION_END_REASONS.ORPHANED, 1000);
     return;
   }
 
-  if (connectedParticipants.length < requiredPlayers) {
-    kubicLog.warn(`[GameEventService]::checkSessionViability: Session ${sessionId} has insufficient connected players (${connectedParticipants.length}/${requiredPlayers}), ending session`);
-    endSession(session, SESSION_END_REASONS.INSUFFICIENT_PLAYERS, 5000);
-    broadcastToSession(session, {
-      type: "kubic::sessionEnded",
-      payload: {
-        reason: "insufficient_players",
-        message: "Session ended due to insufficient connected players",
-        connectedParticipants: connectedParticipants.length,
-        requiredParticipants: requiredPlayers
-      }
-    });
-  }
+  kubicLog.warn(`[GameEventService]::checkSessionViability: Session ${sessionId} has insufficient connected players (${connectedParticipants.length}/${requiredPlayers}), ending session`);
+  endSession(session, SESSION_END_REASONS.INSUFFICIENT_PLAYERS, 5000);
+  broadcastToSession(session, {
+    type: "kubic::sessionEnded",
+    payload: {
+      reason: "insufficient_players",
+      message: "Session ended due to insufficient connected players",
+      connectedParticipants: connectedParticipants.length,
+      requiredParticipants: requiredPlayers
+    }
+  });
 }
 
 function startHeartbeatForSession(sessionId) {
@@ -584,10 +622,7 @@ function broadcastToSession(gameSession, messageObj) {
   }
   const message = JSON.stringify(finalMessageObj);
   
-  // Early return if no connections available
-  if (conns.length === 0) {
-    kubicLog.debug(`[GameEventService]::broadcastToSession: No active connections for session ${sessionId}, skipping broadcast of ${messageObj.type} (unsent message: ${JSON.stringify(messageObj)})`);
-    
+  if (!hasPlayerSocket(sessionId)) {
     // Trigger session cleanup only if no participants are connected and no game is active
     setTimeout(() => {
       if (!_sessionManager) return;
@@ -603,7 +638,10 @@ function broadcastToSession(gameSession, messageObj) {
         kubicLog.debug(`[GameEventService]::broadcastToSession - Keeping session ${sessionId} (participants: ${participants.length}, game active: ${isGameActive})`);
       }
     }, 30000).unref(); // 30 second delay to allow for HTTP-only usage and temporary disconnections
-    
+  }
+
+  if (conns.length === 0) {
+    kubicLog.debug(`[GameEventService]::broadcastToSession: No active connections for session ${sessionId}, skipping broadcast of ${messageObj.type} (unsent message: ${JSON.stringify(messageObj)})`);
     return;
   }
   
@@ -624,6 +662,10 @@ function broadcastToSession(gameSession, messageObj) {
       kubicLog.debug(`[GameEventService]::broadcastToSession: Skipping closed WebSocket connection`);
     }
   });
+}
+
+function getSessionIdsWithConnections() {
+  return Array.from(connectionsBySession.keys());
 }
 
 function cleanupSession(sessionId) {
@@ -654,6 +696,7 @@ export const GameEventService = {
   stopHeartbeatForSession,
   isParticipantConnected,
   getConnectedParticipants,
+  getSessionIdsWithConnections,
   cleanupSession,
   checkSessionViability,
   registerBroadcast,

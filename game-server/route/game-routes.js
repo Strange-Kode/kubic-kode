@@ -28,7 +28,7 @@ const validateSessionMiddleware = validateSession(sessionManager);
 
 // Use the POST method if you want to start the game with custom options (such as gridSize), otherwise use GET.
 gameRouter.post("/game/:sessionId/start", validateGameTokenWithParticipant(sessionManager), (req, res) => {
-  const { participantId, ...options } = req.body || {};
+  const { participantId, gameToken, ...options } = req.body || {};
   const gameSession = req.gameSession;
   
   try {
@@ -124,7 +124,8 @@ gameRouter.post("/game/:sessionId/get-player-mappings", validateGameTokenWithPar
 
 // Generic play turn endpoint for all games
 gameRouter.post("/game/:sessionId/play-turn", validateGameTokenWithParticipant(sessionManager), validatePlayableParticipant(sessionManager), (req, res) => {
-  const { participantId, ...moveData } = req.body;
+  // The game gets the move only: a token in it would end up in logs and game code
+  const { participantId, gameToken, ...moveData } = req.body;
   const gameSession = req.gameSession;
   const gameInstance = gameSession.getGameInstance();
   

@@ -46,19 +46,19 @@ describe("with KUBIC_HOLD_SOLO_SESSIONS on", () => {
     returningSocket.close(1000);
   });
 
-  test("a human who comes back before being marked disconnected releases a hold that already started", async () => {
+  test("a human who comes back before being marked disconnected plays on, even if a spectator just left", async () => {
     const { sessionId, humanIds, spectatorIds } = lifecycle.createSession({ humanCount: 1, computerCount: 1, spectatorCount: 1 });
     const human = await lifecycle.connectSeat(sessionId, humanIds[0]);
     const spectator = await lifecycle.connectSeat(sessionId, spectatorIds[0]);
     await lifecycle.dropSocket(spectator.socket);
     await wait(20);
     await lifecycle.dropSocket(human.socket);
-    // The spectator's mark at ~60 ms starts the hold while the human is not yet marked
+    // The spectator's mark at ~60 ms checks the session while the human is not yet marked
     await wait(50);
     const returningHuman = await lifecycle.connectSeat(sessionId, humanIds[0]);
 
     await wait(700);
-    assert.ok(lifecycle.sessionManager.getSession(sessionId), "the returning human must release the hold");
+    assert.ok(lifecycle.sessionManager.getSession(sessionId), "the returning human must not be held or ended");
     assert.deepStrictEqual(lifecycle.endedSessions.filter((ended) => ended.sessionId === sessionId), []);
     returningHuman.socket.close(1000);
   });
@@ -100,6 +100,42 @@ describe("with KUBIC_HOLD_SOLO_SESSIONS on", () => {
     const refusal = await lifecycle.connectSeatExpectingRefusal(sessionId, humanIds[0]);
 
     assert.deepStrictEqual(refusal, { code: 4401, reason: "Game session has ended" });
+  });
+
+  test("a human who drops twice gets a full hold each time", async () => {
+    const { sessionId, humanIds } = lifecycle.createSession({ humanCount: 1, computerCount: 1 });
+    const first = await lifecycle.connectSeat(sessionId, humanIds[0]);
+    await lifecycle.dropSocket(first.socket);
+    await wait(350);
+    const second = await lifecycle.connectSeat(sessionId, humanIds[0]);
+    await lifecycle.dropSocket(second.socket);
+
+    await wait(350);
+    assert.ok(lifecycle.sessionManager.getSession(sessionId), "the first hold's timer must not end the second");
+    await waitFor(() => !lifecycle.sessionManager.getSession(sessionId));
+  });
+
+  test("a human whose older tab stays silent is held, and the hold still runs out", async () => {
+    const { sessionId, humanIds } = lifecycle.createSession({ humanCount: 1, computerCount: 3 });
+    await lifecycle.connectSeat(sessionId, humanIds[0]);
+    const newerTab = await lifecycle.connectSeat(sessionId, humanIds[0]);
+    await lifecycle.dropSocket(newerTab.socket);
+
+    await waitFor(() => lifecycle.endedSessions.some((ended) => ended.sessionId === sessionId));
+    assert.strictEqual(lifecycle.endedSessions.find((ended) => ended.sessionId === sessionId).reason, "hold_expired");
+  });
+
+  test("a session is still removed when a second human joins after the game ended in a hold, then leaves", async () => {
+    const { sessionId, session, humanIds } = lifecycle.createSession({ humanCount: 1, computerCount: 1, spareSeatCount: 1 });
+    const { socket } = await lifecycle.connectSeat(sessionId, humanIds[0]);
+    await lifecycle.dropSocket(socket);
+    await wait(200);
+    session.markEnded("game_won");
+    const joinedId = session.addParticipant("Late human", "user");
+    const joined = await lifecycle.connectSeat(sessionId, joinedId);
+    await lifecycle.dropSocket(joined.socket);
+
+    await waitFor(() => !lifecycle.sessionManager.getSession(sessionId));
   });
 
   test("a session with two humans is not held", async () => {

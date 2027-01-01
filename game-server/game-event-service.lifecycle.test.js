@@ -18,6 +18,13 @@ after(async () => {
   await lifecycle.stop();
 });
 
+/* The client's own beat is every 25 seconds, so it only keeps a seat here by answering */
+function answerHeartbeats(socket) {
+  socket.on("message", (data) => {
+    if (JSON.parse(data.toString()).type === "kubic::heartbeat") socket.send(JSON.stringify({ type: "heartbeat" }));
+  });
+}
+
 describe("with KUBIC_HOLD_SOLO_SESSIONS off", () => {
   test("a human alone against computers is not held: the session ends as orphaned", async () => {
     const { sessionId, humanIds } = lifecycle.createSession({ humanCount: 1, computerCount: 1 });
@@ -73,6 +80,45 @@ describe("with KUBIC_HOLD_SOLO_SESSIONS off", () => {
     await lifecycle.dropSocket(olderTab.socket);
 
     await waitFor(() => otherHuman.messages.some((message) => message.type === "kubic::participantDisconnected"), 400);
+  });
+
+  test("a player who closes the newer of two tabs keeps the seat through the older one", async () => {
+    const { sessionId, session, humanIds } = lifecycle.createSession({ humanCount: 2, computerCount: 0 });
+    const otherHuman = await lifecycle.connectSeat(sessionId, humanIds[1]);
+    const olderTab = await lifecycle.connectSeat(sessionId, humanIds[0]);
+    const newerTab = await lifecycle.connectSeat(sessionId, humanIds[0]);
+
+    answerHeartbeats(olderTab.socket);
+    await lifecycle.dropSocket(newerTab.socket);
+    await wait(250);
+
+    assert.ok(lifecycle.sessionManager.getSession(sessionId), "session should still exist");
+    assert.strictEqual(session.getParticipantById(humanIds[0]).disconnected, false);
+    assert.ok(!otherHuman.messages.some((message) => message.type === "kubic::participantDisconnected"));
+  });
+
+  test("an older tab that stays silent does not keep the seat", async () => {
+    const { sessionId, humanIds } = lifecycle.createSession({ humanCount: 2, computerCount: 0 });
+    const otherHuman = await lifecycle.connectSeat(sessionId, humanIds[1]);
+    await lifecycle.connectSeat(sessionId, humanIds[0]);
+    const newerTab = await lifecycle.connectSeat(sessionId, humanIds[0]);
+
+    await lifecycle.dropSocket(newerTab.socket);
+
+    await waitFor(() => otherHuman.messages.some((message) => message.type === "kubic::participantDisconnected"), 400);
+  });
+
+  test("a finished game refuses sockets once its players are gone and it is being removed", async () => {
+    const { sessionId, session, humanIds } = lifecycle.createSession({ humanCount: 1, computerCount: 1, isGameActive: false });
+    const { socket } = await lifecycle.connectSeat(sessionId, humanIds[0]);
+    session.markEnded("game_won");
+    await lifecycle.dropSocket(socket);
+    await waitFor(() => session.getParticipantById(humanIds[0]).disconnected);
+
+    const refusal = await lifecycle.connectSeatExpectingRefusal(sessionId, humanIds[0]);
+
+    assert.deepStrictEqual(refusal, { code: 4401, reason: "Game session has ended" });
+    assert.strictEqual(lifecycle.endedSessions.filter((ended) => ended.sessionId === sessionId).length, 1);
   });
 
   test("the reconnection window removes the participant instead of throwing on the string id", async () => {

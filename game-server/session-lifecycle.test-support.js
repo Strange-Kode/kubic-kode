@@ -44,10 +44,10 @@ export async function startLifecycleServer() {
     };
   }
 
-  function createSession({ humanCount, computerCount, spectatorCount = 0, isStarted = true, isGameActive = true }) {
+  function createSession({ humanCount, computerCount, spectatorCount = 0, spareSeatCount = 0, isStarted = true, isGameActive = true }) {
     sessionCount += 1;
     const sessionId = `session-${sessionCount}`;
-    const session = new GameSession(sessionId, humanCount + computerCount);
+    const session = new GameSession(sessionId, humanCount + computerCount + spareSeatCount);
     session.setGameInstance(createGameInstanceDouble(isGameActive));
     const humanIds = [];
     for (let index = 0; index < humanCount; index++) {
@@ -65,11 +65,15 @@ export async function startLifecycleServer() {
     return { sessionId, session, humanIds, spectatorIds };
   }
 
-  async function connectSeat(sessionId, participantId) {
+  function openSeatSocket(sessionId, participantId) {
     const token = gameTokenService.instance.generateToken(sessionId, participantId);
-    const socket = new WebSocket(
+    return new WebSocket(
       `ws://127.0.0.1:${port}/?sessionId=${sessionId}&participantId=${participantId}&gameToken=${encodeURIComponent(token)}`,
     );
+  }
+
+  async function connectSeat(sessionId, participantId) {
+    const socket = openSeatSocket(sessionId, participantId);
     openSockets.add(socket);
     socket.on("close", () => openSockets.delete(socket));
     const messages = [];
@@ -81,10 +85,7 @@ export async function startLifecycleServer() {
 
   /* Resolves with the close code when the server refuses the seat */
   async function connectSeatExpectingRefusal(sessionId, participantId) {
-    const token = gameTokenService.instance.generateToken(sessionId, participantId);
-    const socket = new WebSocket(
-      `ws://127.0.0.1:${port}/?sessionId=${sessionId}&participantId=${participantId}&gameToken=${encodeURIComponent(token)}`,
-    );
+    const socket = openSeatSocket(sessionId, participantId);
     const [code, reason] = await once(socket, "close");
     return { code, reason: reason.toString() };
   }

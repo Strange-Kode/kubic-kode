@@ -14,6 +14,7 @@ import {
 
 import { kubicLog } from "../../kubic-log.js";
 import { run as runHooks } from "../../game-module/module-system/hooks.js";
+import { SESSION_END_REASONS } from "./session-end-reasons.js";
 
 export class GameSession {
   /**
@@ -329,7 +330,7 @@ export class GameSession {
    * @param {string} reason - One of SESSION_END_REASONS, handed to
    *   session:ended hooks
    */
-  markEnded(reason) {
+  markEnded(reason = SESSION_END_REASONS.GAME_STOPPED) {
     this._started = false;
     this._endReason = reason;
     if (this._inactivityManager) {
